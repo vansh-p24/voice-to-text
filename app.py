@@ -10,11 +10,11 @@ from pathlib import Path
 # pyrefly: ignore[missing-import]
 import av
 # pyrefly: ignore[missing-import]
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 # pyrefly: ignore[missing-import]
 from fastapi.middleware.cors import CORSMiddleware
 # pyrefly: ignore[missing-import]
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 # pyrefly: ignore[missing-import]
 from fastapi.staticfiles import StaticFiles
 # pyrefly: ignore[missing-import]
@@ -25,6 +25,7 @@ from faster_whisper.tokenizer import _LANGUAGE_CODES
 from pydantic import BaseModel, Field
 
 from keys import KeyStore, SlidingWindowRateLimiter, check_allowlists
+from portal import SESSION_COOKIE_NAME, SESSION_TTL_DAYS, UserRecord, UserStore
 
 # Settings come from environment variables
 ENV = os.getenv("ENV", "development").strip().lower()
@@ -59,6 +60,15 @@ SERVE_STATIC = os.getenv("SERVE_STATIC", "false" if IS_PROD else "true").strip()
     "true",
     "yes",
 )
+ENABLE_PORTAL = os.getenv("ENABLE_PORTAL", "true").strip().lower() in ("1", "true", "yes")
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true" if IS_PROD else "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+MAX_KEYS_PER_USER = max(1, int(os.getenv("MAX_KEYS_PER_USER", "5")))
+SELF_SERVICE_MAX_RPM = max(1, int(os.getenv("SELF_SERVICE_MAX_RPM", "30")))
+AUTH_RATE_LIMIT_RPM = max(1, int(os.getenv("AUTH_RATE_LIMIT_RPM", "20")))
 
 SUPPORTED_LANGUAGES = frozenset(_LANGUAGE_CODES)
 
@@ -80,6 +90,7 @@ else:
         )
 
 key_store = KeyStore(KEYS_DB_PATH)
+user_store = UserStore(KEYS_DB_PATH)
 rate_limiter = SlidingWindowRateLimiter()
 
 app = FastAPI(title="Voice to Text API")
@@ -107,6 +118,58 @@ class UpdateKeyRequest(BaseModel):
     rate_limit_rpm: int | None = Field(default=None, ge=0)
     allowed_origins: list[str] | None = None
     allowed_ips: list[str] | None = None
+
+
+class AuthRequest(BaseModel):
+    email: str = Field(..., min_length=1, max_length=254)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class SelfServiceCreateKeyRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    rate_limit_rpm: int = Field(30, ge=1)
+    allowed_origins: list[str] = Field(default_factory=list)
+    allowed_ips: list[str] = Field(default_factory=list)
+
+
+def _portal_limits() -> dict:
+    return {"max_keys_per_user": MAX_KEYS_PER_USER, "max_rpm": SELF_SERVICE_MAX_RPM}
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=COOKIE_SECURE,
+        max_age=SESSION_TTL_DAYS * 86400,
+        path="/",
+    )
+
+
+def _require_portal_enabled() -> None:
+    if not ENABLE_PORTAL:
+        raise HTTPException(404, "Self-service portal is disabled")
+
+
+def _rate_limit_auth(request: Request, action: str) -> None:
+    ip = _get_client_ip(request) or "unknown"
+    allowed, retry_after = rate_limiter.allow(f"auth:{action}:{ip}", AUTH_RATE_LIMIT_RPM)
+    if not allowed:
+        raise HTTPException(
+            429,
+            "Too many attempts, please retry shortly",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def require_user(request: Request) -> UserRecord:
+    _require_portal_enabled()
+    user = user_store.get_user_by_session(request.cookies.get(SESSION_COOKIE_NAME))
+    if user is None:
+        raise HTTPException(401, "Not signed in")
+    return user
 
 
 def _extract_api_key(x_api_key: str, authorization: str) -> str:
@@ -177,6 +240,92 @@ def ready():
     if _model is None:
         raise HTTPException(503, "Model not loaded yet")
     return {"status": "ready", "model": MODEL_NAME}
+
+
+@app.get("/dashboard", include_in_schema=False)
+def dashboard_page():
+    _require_portal_enabled()
+    return FileResponse(Path(__file__).parent / "static" / "dashboard.html")
+
+
+@app.post("/v1/auth/register", status_code=201)
+def auth_register(payload: AuthRequest, request: Request, response: Response):
+    _require_portal_enabled()
+    _rate_limit_auth(request, "register")
+    try:
+        user = user_store.register(payload.email, payload.password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except FileExistsError as exc:
+        raise HTTPException(409, str(exc))
+    token = user_store.create_session(user.id)
+    _set_session_cookie(response, token)
+    logger.info("Registered portal user id=%s", user.id)
+    return {"user": user.to_dict(), "limits": _portal_limits()}
+
+
+@app.post("/v1/auth/login")
+def auth_login(payload: AuthRequest, request: Request, response: Response):
+    _require_portal_enabled()
+    _rate_limit_auth(request, "login")
+    user = user_store.authenticate(payload.email, payload.password)
+    if user is None:
+        raise HTTPException(401, "Invalid email or password")
+    token = user_store.create_session(user.id)
+    _set_session_cookie(response, token)
+    logger.info("Portal user logged in id=%s", user.id)
+    return {"user": user.to_dict(), "limits": _portal_limits()}
+
+
+@app.post("/v1/auth/logout")
+def auth_logout(request: Request, response: Response):
+    _require_portal_enabled()
+    user_store.delete_session(request.cookies.get(SESSION_COOKIE_NAME))
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "ok"}
+
+
+@app.get("/v1/auth/me")
+def auth_me(user: UserRecord = Depends(require_user)):
+    return {"user": user.to_dict(), "limits": _portal_limits()}
+
+
+@app.get("/v1/me/keys")
+def me_list_keys(user: UserRecord = Depends(require_user)):
+    records = key_store.list_keys(include_revoked=True, user_id=user.id)
+    return {"keys": [rec.to_dict() for rec in records], "limits": _portal_limits()}
+
+
+@app.post("/v1/me/keys", status_code=201)
+def me_create_key(payload: SelfServiceCreateKeyRequest, user: UserRecord = Depends(require_user)):
+    if key_store.count_active_keys(user.id) >= MAX_KEYS_PER_USER:
+        raise HTTPException(
+            400,
+            f"Maximum of {MAX_KEYS_PER_USER} active API keys reached. Revoke an existing key first.",
+        )
+    if payload.rate_limit_rpm > SELF_SERVICE_MAX_RPM:
+        raise HTTPException(400, f"rate_limit_rpm cannot exceed {SELF_SERVICE_MAX_RPM}")
+    try:
+        raw_key, record = key_store.create_key(
+            payload.name,
+            user_id=user.id,
+            rate_limit_rpm=payload.rate_limit_rpm,
+            allowed_origins=payload.allowed_origins,
+            allowed_ips=payload.allowed_ips,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    logger.info("Portal user id=%s created key id=%s prefix=%s", user.id, record.id, record.key_prefix)
+    return {"key": raw_key, **record.to_dict()}
+
+
+@app.delete("/v1/me/keys/{key_id}")
+def me_revoke_key(key_id: int, user: UserRecord = Depends(require_user)):
+    record = key_store.revoke_key(key_id, user_id=user.id)
+    if record is None:
+        raise HTTPException(404, "API key not found")
+    logger.info("Portal user id=%s revoked key id=%s prefix=%s", user.id, record.id, record.key_prefix)
+    return record.to_dict()
 
 
 @app.post("/v1/admin/keys", status_code=201, dependencies=[Depends(require_admin)])

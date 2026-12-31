@@ -79,10 +79,12 @@ class ApiKeyRecord:
     created_at: str
     last_used_at: str | None
     revoked_at: str | None
+    user_id: int | None = None
 
     def to_dict(self) -> dict:
         return {
             "id": self.id,
+            "user_id": self.user_id,
             "name": self.name,
             "key_prefix": self.key_prefix,
             "rate_limit_rpm": self.rate_limit_rpm,
@@ -175,6 +177,7 @@ class KeyStore:
                     """
                     CREATE TABLE IF NOT EXISTS api_keys (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER,
                         name TEXT NOT NULL,
                         key_prefix TEXT NOT NULL,
                         key_hash TEXT NOT NULL UNIQUE,
@@ -189,12 +192,16 @@ class KeyStore:
                     )
                     """
                 )
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(api_keys)").fetchall()}
+                if "user_id" not in cols:
+                    conn.execute("ALTER TABLE api_keys ADD COLUMN user_id INTEGER")
                 conn.commit()
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ApiKeyRecord:
         return ApiKeyRecord(
             id=int(row["id"]),
+            user_id=int(row["user_id"]) if row["user_id"] is not None else None,
             name=row["name"],
             key_prefix=row["key_prefix"],
             rate_limit_rpm=int(row["rate_limit_rpm"]),
@@ -211,6 +218,7 @@ class KeyStore:
         self,
         name: str,
         *,
+        user_id: int | None = None,
         rate_limit_rpm: int = 60,
         allowed_origins: list[str] | None = None,
         allowed_ips: list[str] | None = None,
@@ -231,11 +239,12 @@ class KeyStore:
                 cur = conn.execute(
                     """
                     INSERT INTO api_keys (
-                        name, key_prefix, key_hash, rate_limit_rpm,
+                        user_id, name, key_prefix, key_hash, rate_limit_rpm,
                         allowed_origins, allowed_ips, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        user_id,
                         clean_name,
                         key_prefix,
                         key_hash,
@@ -249,6 +258,14 @@ class KeyStore:
                 conn.commit()
                 row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
         return raw_key, self._row_to_record(row)
+
+    def count_active_keys(self, user_id: int) -> int:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM api_keys WHERE user_id = ? AND revoked_at IS NULL",
+                (user_id,),
+            ).fetchone()
+        return int(row["cnt"])
 
     def verify_key(self, raw_key: str) -> ApiKeyRecord | None:
         """Look up an active (non-revoked) API key by raw value."""
@@ -264,24 +281,42 @@ class KeyStore:
             return None
         return self._row_to_record(row)
 
-    def list_keys(self, include_revoked: bool = True) -> list[ApiKeyRecord]:
-        query = "SELECT * FROM api_keys"
+    def list_keys(
+        self,
+        include_revoked: bool = True,
+        *,
+        user_id: int | None = None,
+    ) -> list[ApiKeyRecord]:
+        clauses: list[str] = []
+        params: list[object] = []
         if not include_revoked:
-            query += " WHERE revoked_at IS NULL"
+            clauses.append("revoked_at IS NULL")
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        query = "SELECT * FROM api_keys"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY id ASC"
         with closing(self._connect()) as conn:
-            rows = conn.execute(query).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [self._row_to_record(r) for r in rows]
 
-    def get_key(self, key_id: int) -> ApiKeyRecord | None:
+    def get_key(self, key_id: int, *, user_id: int | None = None) -> ApiKeyRecord | None:
+        query = "SELECT * FROM api_keys WHERE id = ?"
+        params: list[object] = [key_id]
+        if user_id is not None:
+            query += " AND user_id = ?"
+            params.append(user_id)
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+            row = conn.execute(query, params).fetchone()
         return self._row_to_record(row) if row else None
 
     def update_key(
         self,
         key_id: int,
         *,
+        user_id: int | None = None,
         name: str | None = None,
         rate_limit_rpm: int | None = None,
         allowed_origins: list[str] | None = None,
@@ -308,34 +343,54 @@ class KeyStore:
             updates.append("allowed_ips = ?")
             params.append(json.dumps(normalize_ips(allowed_ips)))
 
+        where_sql = "id = ?"
+        where_params: list[object] = [key_id]
+        if user_id is not None:
+            where_sql += " AND user_id = ?"
+            where_params.append(user_id)
+
         with self._write_lock:
             with closing(self._connect()) as conn:
                 if updates:
-                    params.append(key_id)
                     cur = conn.execute(
-                        f"UPDATE api_keys SET {', '.join(updates)} WHERE id = ?",
-                        params,
+                        f"UPDATE api_keys SET {', '.join(updates)} WHERE {where_sql}",
+                        [*params, *where_params],
                     )
                     if cur.rowcount == 0:
                         return None
                     conn.commit()
-                row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+                row = conn.execute(
+                    f"SELECT * FROM api_keys WHERE {where_sql}",
+                    where_params,
+                ).fetchone()
         return self._row_to_record(row) if row else None
 
-    def revoke_key(self, key_id: int) -> ApiKeyRecord | None:
+    def revoke_key(self, key_id: int, *, user_id: int | None = None) -> ApiKeyRecord | None:
         now = _utc_now_iso()
+        where_sql = "id = ?"
+        where_params: list[object] = [key_id]
+        if user_id is not None:
+            where_sql += " AND user_id = ?"
+            where_params.append(user_id)
+
         with self._write_lock:
             with closing(self._connect()) as conn:
-                row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+                row = conn.execute(
+                    f"SELECT * FROM api_keys WHERE {where_sql}",
+                    where_params,
+                ).fetchone()
                 if row is None:
                     return None
                 if row["revoked_at"] is None:
                     conn.execute(
-                        "UPDATE api_keys SET revoked_at = ? WHERE id = ?",
-                        (now, key_id),
+                        f"UPDATE api_keys SET revoked_at = ? WHERE {where_sql}",
+                        [now, *where_params],
                     )
                     conn.commit()
-                    row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+                    row = conn.execute(
+                        f"SELECT * FROM api_keys WHERE {where_sql}",
+                        where_params,
+                    ).fetchone()
         return self._row_to_record(row)
 
     def record_usage(self, key_id: int, audio_seconds: float) -> None:

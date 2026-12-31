@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>API Key Dashboard — Voice to Text</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dark: #0284c7;
+      --ok: #22c55e;
+      --danger: #ef4444;
+      --warn-bg: #3b2f0b;
+      --warn-border: #ca8a04;
+      --warn-text: #fde68a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 28px 16px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    }
+    header h1 { margin: 0; font-size: 1.35rem; }
+    header p { margin: 2px 0 0; color: var(--muted); font-size: 0.9rem; }
+    .user-bar { display: flex; align-items: center; gap: 12px; font-size: 0.9rem; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .auth-card { max-width: 420px; margin: 48px auto; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+    .tabs button {
+      flex: 1; padding: 9px 12px; border-radius: 7px; border: 1px solid var(--border);
+      background: transparent; color: var(--muted); cursor: pointer; font-weight: 600;
+    }
+    .tabs button.active { background: var(--accent-dark); border-color: var(--accent-dark); color: #fff; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin: 12px 0 4px; }
+    input {
+      width: 100%; padding: 9px 11px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); font-size: 0.95rem;
+    }
+    input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 9px 16px; border-radius: 7px; border: 1px solid transparent;
+      background: var(--accent-dark); color: #fff; font-weight: 600; font-size: 0.9rem;
+      cursor: pointer; margin-top: 14px;
+    }
+    .btn:hover { background: #0369a1; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-ghost {
+      background: transparent; border-color: var(--border); color: var(--text); margin-top: 0;
+      padding: 6px 12px; font-size: 0.82rem;
+    }
+    .btn-ghost:hover { background: #26354d; }
+    .btn-danger {
+      background: transparent; border-color: #7f1d1d; color: #fca5a5; margin-top: 0;
+      padding: 5px 10px; font-size: 0.8rem;
+    }
+    .btn-danger:hover { background: #7f1d1d; color: #fff; }
+    .msg { margin-top: 12px; font-size: 0.88rem; min-height: 1.2em; }
+    .msg.err { color: #fca5a5; }
+    .msg.ok { color: #86efac; }
+    .banner {
+      background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-text);
+      border-radius: 10px; padding: 16px; margin-bottom: 20px;
+    }
+    .banner-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+    .key-box {
+      flex: 1; min-width: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92rem; background: var(--surface-2); color: #fff;
+      padding: 9px 12px; border-radius: 7px; border: 1px solid var(--warn-border);
+      word-break: break-all;
+    }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; }
+    .pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+    }
+    .pill.active { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .pill.revoked { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+    .muted { color: var(--muted); font-size: 0.84rem; }
+    .hidden { display: none !important; }
+    pre {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px 14px; overflow-x: auto; font-size: 0.82rem; color: #e2e8f0; margin: 8px 0 0;
+    }
+    h2 { margin: 0 0 6px; font-size: 1.05rem; }
+    .section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
+    .stats { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; font-size: 0.9rem; color: var(--muted); }
+    .stats strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Voice to Text API — Developer Dashboard</h1>
+        <p>Create, monitor, and revoke your API keys</p>
+      </div>
+      <div id="userBar" class="user-bar hidden">
+        <span id="userEmail" class="mono"></span>
+        <button id="logoutBtn" class="btn btn-ghost" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <section id="authSection" class="card auth-card hidden">
+      <div class="tabs">
+        <button id="tabLogin" type="button" class="active">Sign in</button>
+        <button id="tabRegister" type="button">Create account</button>
+      </div>
+      <form id="authForm">
+        <label for="authEmail">Email</label>
+        <input id="authEmail" type="email" autocomplete="email" required placeholder="you@example.com">
+        <label for="authPassword">Password</label>
+        <input id="authPassword" type="password" autocomplete="current-password" required minlength="8" placeholder="At least 8 characters">
+        <button id="authSubmit" class="btn" type="submit" style="width:100%">Sign in</button>
+        <div id="authMsg" class="msg" role="status"></div>
+      </form>
+    </section>
+
+    <main id="dashSection" class="hidden">
+      <div id="newKeyBanner" class="banner hidden">
+        <strong>Save this API key now — it will not be shown again.</strong>
+        <div class="banner-row">
+          <div id="newKeyValue" class="key-box"></div>
+          <button id="copyKeyBtn" class="btn" type="button" style="margin-top:0">Copy</button>
+          <button id="dismissBannerBtn" class="btn btn-ghost" type="button">Dismiss</button>
+        </div>
+      </div>
+
+      <section class="card">
+        <h2>Create a new API key</h2>
+        <div id="limitInfo" class="stats"></div>
+        <form id="createKeyForm">
+          <div class="grid">
+            <div>
+              <label for="keyName">Key name</label>
+              <input id="keyName" type="text" required maxlength="120" placeholder="Production App">
+            </div>
+            <div>
+              <label for="keyRpm">Rate limit (requests / min)</label>
+              <input id="keyRpm" type="number" min="1" value="30" required>
+            </div>
+          </div>
+          <div class="grid">
+            <div>
+              <label for="keyOrigins">Allowed origins (optional, comma-separated)</label>
+              <input id="keyOrigins" type="text" placeholder="https://myapp.com">
+            </div>
+            <div>
+              <label for="keyIps">Allowed IPs / CIDRs (optional, comma-separated)</label>
+              <input id="keyIps" type="text" placeholder="203.0.113.10, 10.0.0.0/8">
+            </div>
+          </div>
+          <button id="createKeyBtn" class="btn" type="submit">Generate API Key</button>
+          <div id="createMsg" class="msg" role="status"></div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Your API keys</h2>
+          <button id="refreshBtn" class="btn btn-ghost" type="button">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Prefix</th>
+                <th>Status</th>
+                <th>RPM</th>
+                <th>Requests</th>
+                <th>Audio (s)</th>
+                <th>Allowlists</th>
+                <th>Last used</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="keysBody"></tbody>
+          </table>
+        </div>
+        <div id="keysEmpty" class="muted hidden" style="padding: 14px 0;">No API keys yet. Create one above to get started.</div>
+      </section>
+
+      <section class="card">
+        <h2>Quick start (OpenAI-compatible)</h2>
+        <p class="muted" style="margin-top:0">Works with both <span class="mono">Authorization: Bearer &lt;key&gt;</span> and <span class="mono">X-API-Key: &lt;key&gt;</span>.</p>
+        <div class="muted">cURL</div>
+        <pre id="curlSnippet"></pre>
+        <div class="muted" style="margin-top:12px">Python (openai SDK)</div>
+        <pre id="pySnippet"></pre>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      let authMode = "login";
+      let limits = { max_keys_per_user: 5, max_rpm: 30 };
+
+      function setMsg(el, text, kind = "") {
+        el.textContent = text;
+        el.className = "msg" + (kind ? " " + kind : "");
+      }
+
+      function parseCsv(value) {
+        return value.split(",").map((s) => s.trim()).filter(Boolean);
+      }
+
+      async function api(path, opts = {}) {
+        const res = await fetch(path, {
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+          ...opts,
+        });
+        const raw = await res.text();
+        let data = null;
+        if (raw) {
+          try { data = JSON.parse(raw); } catch { data = null; }
+        }
+        if (!res.ok) {
+          const detail = data && data.detail;
+          const msg = Array.isArray(detail)
+            ? detail.map((d) => d.msg || String(d)).join("; ")
+            : (detail || `HTTP ${res.status}`);
+          throw new Error(msg);
+        }
+        return data;
+      }
+
+      function updateSnippets(sampleKey = "stt_live_YOUR_KEY") {
+        const origin = window.location.origin;
+        $("curlSnippet").textContent =
+`curl -X POST ${origin}/v1/audio/transcriptions \\
+  -H "Authorization: Bearer ${sampleKey}" \\
+  -F "model=whisper-1" \\
+  -F "file=@recording.mp3"`;
+        $("pySnippet").textContent =
+`from openai import OpenAI
+
+client = OpenAI(base_url="${origin}/v1", api_key="${sampleKey}")
+with open("recording.mp3", "rb") as f:
+    res = client.audio.transcriptions.create(model="whisper-1", file=f)
+print(res.text)`;
+      }
+
+      function setAuthMode(mode) {
+        authMode = mode;
+        $("tabLogin").classList.toggle("active", mode === "login");
+        $("tabRegister").classList.toggle("active", mode === "register");
+        $("authSubmit").textContent = mode === "login" ? "Sign in" : "Create account";
+        $("authPassword").setAttribute("autocomplete", mode === "login" ? "current-password" : "new-password");
+        setMsg($("authMsg"), "");
+      }
+
+      function showAuth() {
+        $("authSection").classList.remove("hidden");
+        $("dashSection").classList.add("hidden");
+        $("userBar").classList.add("hidden");
+      }
+
+      function showDash(user) {
+        $("authSection").classList.add("hidden");
+        $("dashSection").classList.remove("hidden");
+        $("userBar").classList.remove("hidden");
+        $("userEmail").textContent = user.email;
+        updateSnippets();
+      }
+
+      function renderKeys(keys) {
+        const body = $("keysBody");
+        body.innerHTML = "";
+        const activeCount = keys.filter((k) => !k.revoked_at).length;
+        const totalReqs = keys.reduce((a, k) => a + k.request_count, 0);
+        const totalSecs = keys.reduce((a, k) => a + k.total_audio_seconds, 0);
+
+        $("limitInfo").innerHTML = "";
+        const items = [
+          ["Active keys", `${activeCount} / ${limits.max_keys_per_user}`],
+          ["Max RPM", `${limits.max_rpm}`],
+          ["Total requests", `${totalReqs}`],
+          ["Total audio", `${totalSecs.toFixed(1)}s`],
+        ];
+        for (const [label, val] of items) {
+          const span = document.createElement("span");
+          span.textContent = `${label}: `;
+          const strong = document.createElement("strong");
+          strong.textContent = val;
+          span.appendChild(strong);
+          $("limitInfo").appendChild(span);
+        }
+        $("keyRpm").max = String(limits.max_rpm);
+        if (Number($("keyRpm").value) > limits.max_rpm) $("keyRpm").value = String(limits.max_rpm);
+
+        if (!keys.length) {
+          $("keysEmpty").classList.remove("hidden");
+          return;
+        }
+        $("keysEmpty").classList.add("hidden");
+
+        for (const k of keys) {
+          const tr = document.createElement("tr");
+
+          const tdName = document.createElement("td");
+          tdName.textContent = k.name;
+          tr.appendChild(tdName);
+
+          const tdPrefix = document.createElement("td");
+          tdPrefix.className = "mono";
+          tdPrefix.textContent = `${k.key_prefix}…`;
+          tr.appendChild(tdPrefix);
+
+          const tdStatus = document.createElement("td");
+          const pill = document.createElement("span");
+          pill.className = "pill " + (k.revoked_at ? "revoked" : "active");
+          pill.textContent = k.revoked_at ? "Revoked" : "Active";
+          tdStatus.appendChild(pill);
+          tr.appendChild(tdStatus);
+
+          const tdRpm = document.createElement("td");
+          tdRpm.textContent = String(k.rate_limit_rpm);
+          tr.appendChild(tdRpm);
+
+          const tdReq = document.createElement("td");
+          tdReq.textContent = String(k.request_count);
+          tr.appendChild(tdReq);
+
+          const tdSec = document.createElement("td");
+          tdSec.textContent = Number(k.total_audio_seconds).toFixed(1);
+          tr.appendChild(tdSec);
+
+          const tdAllow = document.createElement("td");
+          tdAllow.className = "muted";
+          const parts = [];
+          if (k.allowed_origins.length) parts.push("Origins: " + k.allowed_origins.join(", "));
+          if (k.allowed_ips.length) parts.push("IPs: " + k.allowed_ips.join(", "));
+          tdAllow.textContent = parts.length ? parts.join(" | ") : "Any";
+          tr.appendChild(tdAllow);
+
+          const tdUsed = document.createElement("td");
+          tdUsed.className = "muted";
+          tdUsed.textContent = k.last_used_at ? k.last_used_at.replace("T", " ").replace("+00:00", "Z") : "Never";
+          tr.appendChild(tdUsed);
+
+          const tdAct = document.createElement("td");
+          if (!k.revoked_at) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-danger";
+            btn.textContent = "Revoke";
+            btn.onclick = async () => {
+              if (!confirm(`Revoke "${k.name}" (${k.key_prefix}…)? Apps using it will stop working immediately.`)) return;
+              btn.disabled = true;
+              try {
+                await api(`/v1/me/keys/${k.id}`, { method: "DELETE" });
+                await loadKeys();
+              } catch (err) {
+                alert("Failed to revoke: " + err.message);
+                btn.disabled = false;
+              }
+            };
+            tdAct.appendChild(btn);
+          }
+          tr.appendChild(tdAct);
+
+          body.appendChild(tr);
+        }
+      }
+
+      async function loadKeys() {
+        const data = await api("/v1/me/keys");
+        if (data.limits) limits = data.limits;
+        renderKeys(data.keys || []);
+      }
+
+      async function boot() {
+        try {
+          const me = await api("/v1/auth/me");
+          if (me.limits) limits = me.limits;
+          showDash(me.user);
+          await loadKeys();
+        } catch {
+          showAuth();
+        }
+      }
+
+      $("tabLogin").onclick = () => setAuthMode("login");
+      $("tabRegister").onclick = () => setAuthMode("register");
+
+      $("authForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = $("authSubmit");
+        btn.disabled = true;
+        setMsg($("authMsg"), "");
+        try {
+          const endpoint = authMode === "login" ? "/v1/auth/login" : "/v1/auth/register";
+          const res = await api(endpoint, {
+            method: "POST",
+            body: JSON.stringify({
+              email: $("authEmail").value,
+              password: $("authPassword").value,
+            }),
+          });
+          if (res.limits) limits = res.limits;
+          $("authPassword").value = "";
+          showDash(res.user);
+          await loadKeys();
+        } catch (err) {
+          setMsg($("authMsg"), err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      $("logoutBtn").onclick = async () => {
+        try { await api("/v1/auth/logout", { method: "POST" }); } catch {}
+        $("newKeyBanner").classList.add("hidden");
+        $("newKeyValue").textContent = "";
+        showAuth();
+      };
+
+      $("createKeyForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = $("createKeyBtn");
+        btn.disabled = true;
+        setMsg($("createMsg"), "");
+        try {
+          const res = await api("/v1/me/keys", {
+            method: "POST",
+            body: JSON.stringify({
+              name: $("keyName").value,
+              rate_limit_rpm: Number($("keyRpm").value),
+              allowed_origins: parseCsv($("keyOrigins").value),
+              allowed_ips: parseCsv($("keyIps").value),
+            }),
+          });
+          $("newKeyValue").textContent = res.key;
+          $("newKeyBanner").classList.remove("hidden");
+          updateSnippets(res.key);
+          $("createKeyForm").reset();
+          $("keyRpm").value = String(Math.min(30, limits.max_rpm));
+          setMsg($("createMsg"), "Key created successfully.", "ok");
+          await loadKeys();
+        } catch (err) {
+          setMsg($("createMsg"), err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      $("copyKeyBtn").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText($("newKeyValue").textContent);
+          $("copyKeyBtn").textContent = "Copied!";
+          setTimeout(() => { $("copyKeyBtn").textContent = "Copy"; }, 1500);
+        } catch {
+          $("copyKeyBtn").textContent = "Copy manually";
+        }
+      };
+
+      $("dismissBannerBtn").onclick = () => {
+        $("newKeyBanner").classList.add("hidden");
+        $("newKeyValue").textContent = "";
+        updateSnippets();
+      };
+
+      $("refreshBtn").onclick = () => loadKeys().catch((err) => setMsg($("createMsg"), err.message, "err"));
+
+      boot();
+    })();
+  </script>
+</body>
+</html>

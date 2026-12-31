@@ -33,6 +33,11 @@ with open("recording.mp3", "rb") as f:
 print(res.text)
 ```
 
+### Self-Service Developer Dashboard (`/dashboard`)
+Users can sign up, sign in, generate their own `stt_live_...` API keys, inspect usage, and revoke keys at `http://127.0.0.1:8000/dashboard`.
+- Passwords are hashed with `hashlib.scrypt` (random salt) and sessions are SHA-256 hashed in SQLite (`HttpOnly`, `SameSite=Lax` cookie, `Secure` in production).
+- Keys are scoped per user, capped at `MAX_KEYS_PER_USER` active keys and `SELF_SERVICE_MAX_RPM`.
+
 ### Admin API Key Endpoints
 Authenticate with `ADMIN_API_KEY` (via `X-API-Key` or `Authorization: Bearer`):
 - `POST /v1/admin/keys` — create a key (`name`, `rate_limit_rpm`, `allowed_origins`, `allowed_ips`); returns raw `key` **once**
