@@ -13,12 +13,25 @@ Open http://127.0.0.1:8000. The first transcription downloads the model, so it i
 - `GET /health` — liveness check (`status`, `model`, `loaded`)
 - `GET /ready` — readiness check (`200` when model is loaded, `503` otherwise)
 - `POST /v1/transcribe` (multipart form), auth via `X-API-Key: <key>` **or** `Authorization: Bearer <key>`
+- `POST /v1/audio/transcriptions` — **OpenAI-compatible** transcription endpoint (same auth, limits, rate limiting, and usage tracking)
 
 | Field | Value |
 |---|---|
 | file | audio file (webm, wav, mp3, m4a, ogg) |
 | language | empty for auto, or a valid Whisper code such as `en`, `hi`, `gu` |
-| task | `transcribe` (default) or `translate` (to English) |
+| task | `transcribe` (default) or `translate` (to English) (`/v1/transcribe` only) |
+
+### OpenAI-compatible usage (`/v1/audio/transcriptions`)
+Supports `file`, `model` (accepted for SDK compatibility; server uses `WHISPER_MODEL`), `language`, `prompt` (mapped to `initial_prompt`), `temperature` (`0.0`–`1.0`), and `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`).
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="stt_live_YOUR_KEY")
+with open("recording.mp3", "rb") as f:
+    res = client.audio.transcriptions.create(model="whisper-1", file=f)
+print(res.text)
+```
 
 ### Admin API Key Endpoints
 Authenticate with `ADMIN_API_KEY` (via `X-API-Key` or `Authorization: Bearer`):

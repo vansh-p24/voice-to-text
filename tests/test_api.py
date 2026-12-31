@@ -123,3 +123,74 @@ def test_concurrency_limit_returns_503(monkeypatch):
     res = post(b"audio")
     assert res.status_code == 503
     assert res.headers.get("retry-after") == "5"
+
+
+def test_openai_transcriptions_formats_and_options(monkeypatch):
+    class Segment:
+        def __init__(self, start, end, text):
+            self.start, self.end, self.text = start, end, text
+
+    class Info:
+        language, duration = "en", 61.25
+
+    captured = {}
+
+    class Fake:
+        def transcribe(self, audio, **kwargs):
+            captured.update(kwargs)
+            return iter([Segment(0.0, 1.5, "Hello"), Segment(59.9999, 61.25, "world")]), Info()
+
+    monkeypatch.setattr("app.get_model", lambda: Fake())
+    headers = {"Authorization": "Bearer dev-key"}
+
+    def call(**form):
+        return client.post(
+            "/v1/audio/transcriptions",
+            headers=headers,
+            files={"file": ("clip.wav", b"audio")},
+            data=form,
+        )
+
+    # Default json format + option forwarding
+    r_json = call(model="whisper-1", language="en", prompt="Acme", temperature="0.2")
+    assert r_json.status_code == 200
+    assert r_json.json() == {"text": "Hello world"}
+    assert captured["language"] == "en"
+    assert captured["task"] == "transcribe"
+    assert captured["initial_prompt"] == "Acme"
+    assert captured["temperature"] == 0.2
+
+    # verbose_json
+    r_verbose = call(response_format="verbose_json")
+    assert r_verbose.status_code == 200
+    vb = r_verbose.json()
+    assert vb["task"] == "transcribe"
+    assert vb["language"] == "en"
+    assert vb["duration"] == 61.25
+    assert vb["text"] == "Hello world"
+    assert vb["segments"] == [
+        {"id": 0, "start": 0.0, "end": 1.5, "text": "Hello"},
+        {"id": 1, "start": 60.0, "end": 61.25, "text": "world"},
+    ]
+
+    # text
+    r_text = call(response_format="text")
+    assert r_text.status_code == 200
+    assert r_text.text == "Hello world"
+
+    # srt
+    r_srt = call(response_format="srt")
+    assert r_srt.status_code == 200
+    assert "1\n00:00:00,000 --> 00:00:01,500\nHello" in r_srt.text
+    assert "2\n00:01:00,000 --> 00:01:01,250\nworld" in r_srt.text
+
+    # vtt
+    r_vtt = call(response_format="vtt")
+    assert r_vtt.status_code == 200
+    assert r_vtt.text.startswith("WEBVTT\n\n")
+    assert "00:00:00.000 --> 00:00:01.500\nHello" in r_vtt.text
+
+    # Validation errors
+    assert call(response_format="xml").status_code == 400
+    assert call(temperature="1.5").status_code == 400
+    assert client.post("/v1/audio/transcriptions", files={"file": ("a", b"x")}).status_code == 401

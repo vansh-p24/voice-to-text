@@ -14,6 +14,8 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 # pyrefly: ignore[missing-import]
 from fastapi.middleware.cors import CORSMiddleware
 # pyrefly: ignore[missing-import]
+from fastapi.responses import PlainTextResponse
+# pyrefly: ignore[missing-import]
 from fastapi.staticfiles import StaticFiles
 # pyrefly: ignore[missing-import]
 from faster_whisper import WhisperModel
@@ -232,15 +234,45 @@ def admin_revoke_key(key_id: int):
     return record.to_dict()
 
 
-@app.post("/v1/transcribe")
-def transcribe(
+SUPPORTED_RESPONSE_FORMATS = frozenset({"json", "text", "verbose_json", "srt", "vtt"})
+
+
+def _format_timestamp(seconds: float, sep: str) -> str:
+    total_ms = int(round(max(0.0, seconds) * 1000))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{ms:03d}"
+
+
+def _to_srt(segments: list[dict]) -> str:
+    blocks = [
+        f"{idx}\n{_format_timestamp(seg['start'], ',')} --> {_format_timestamp(seg['end'], ',')}\n{seg['text']}"
+        for idx, seg in enumerate(segments, start=1)
+    ]
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def _to_vtt(segments: list[dict]) -> str:
+    blocks = [
+        f"{_format_timestamp(seg['start'], '.')} --> {_format_timestamp(seg['end'], '.')}\n{seg['text']}"
+        for seg in segments
+    ]
+    body = "\n\n".join(blocks)
+    return f"WEBVTT\n\n{body}\n" if body else "WEBVTT\n"
+
+
+def _run_transcription(
+    *,
     request: Request,
-    file: UploadFile = File(...),
-    language: str = Form(""),        # "" = auto detect, or "en", "hi", "gu"
-    task: str = Form("transcribe"),  # "translate" gives English output
-    x_api_key: str = Header(""),
-    authorization: str = Header(""),
-):
+    file: UploadFile,
+    language: str,
+    task: str,
+    x_api_key: str,
+    authorization: str,
+    initial_prompt: str | None = None,
+    temperature: float | None = None,
+) -> dict:
     presented = _extract_api_key(x_api_key, authorization)
     if not presented:
         raise HTTPException(401, "Invalid API key")
@@ -282,6 +314,9 @@ def transcribe(
     if language and language not in SUPPORTED_LANGUAGES:
         raise HTTPException(400, f"Unsupported language code: {language}")
 
+    if temperature is not None and not (0.0 <= temperature <= 1.0):
+        raise HTTPException(400, "temperature must be between 0.0 and 1.0")
+
     data = file.file.read(MAX_BYTES + 1)
     if not data:
         raise HTTPException(400, "Empty file")
@@ -309,12 +344,17 @@ def transcribe(
             raise HTTPException(503, f"Could not load the Whisper model: {type(exc).__name__}")
 
         try:
-            segments, info = model.transcribe(
-                io.BytesIO(data),
-                language=language or None,
-                task=task,
-                vad_filter=True,  # skip silence
-            )
+            transcribe_kwargs: dict = {
+                "language": language or None,
+                "task": task,
+                "vad_filter": True,  # skip silence
+            }
+            if initial_prompt:
+                transcribe_kwargs["initial_prompt"] = initial_prompt
+            if temperature is not None:
+                transcribe_kwargs["temperature"] = temperature
+
+            segments, info = model.transcribe(io.BytesIO(data), **transcribe_kwargs)
             if info.duration is not None and info.duration > MAX_SECONDS:
                 raise HTTPException(413, f"Audio too long (max {int(MAX_SECONDS)}s)")
             parts = [
@@ -358,6 +398,75 @@ def transcribe(
         }
     finally:
         _transcribe_sem.release()
+
+
+@app.post("/v1/transcribe")
+def transcribe(
+    request: Request,
+    file: UploadFile = File(...),
+    language: str = Form(""),        # "" = auto detect, or "en", "hi", "gu"
+    task: str = Form("transcribe"),  # "translate" gives English output
+    x_api_key: str = Header(""),
+    authorization: str = Header(""),
+):
+    return _run_transcription(
+        request=request,
+        file=file,
+        language=language,
+        task=task,
+        x_api_key=x_api_key,
+        authorization=authorization,
+    )
+
+
+@app.post("/v1/audio/transcriptions")
+def openai_transcriptions(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str = Form("whisper-1"),         # accepted for OpenAI SDK compatibility
+    language: str = Form(""),
+    prompt: str = Form(""),
+    response_format: str = Form("json"),      # json, text, verbose_json, srt, vtt
+    temperature: float = Form(0.0),
+    x_api_key: str = Header(""),
+    authorization: str = Header(""),
+):
+    _ = model  # Server uses configured WHISPER_MODEL
+    fmt = response_format.strip().lower()
+    if fmt not in SUPPORTED_RESPONSE_FORMATS:
+        raise HTTPException(
+            400,
+            f"Unsupported response_format: {response_format}. Use one of: json, text, verbose_json, srt, vtt",
+        )
+
+    result = _run_transcription(
+        request=request,
+        file=file,
+        language=language,
+        task="transcribe",
+        x_api_key=x_api_key,
+        authorization=authorization,
+        initial_prompt=prompt or None,
+        temperature=temperature,
+    )
+
+    if fmt == "json":
+        return {"text": result["text"]}
+    if fmt == "text":
+        return PlainTextResponse(result["text"])
+    if fmt == "srt":
+        return PlainTextResponse(_to_srt(result["segments"]), media_type="application/x-subrip; charset=utf-8")
+    if fmt == "vtt":
+        return PlainTextResponse(_to_vtt(result["segments"]), media_type="text/vtt; charset=utf-8")
+    return {
+        "task": "transcribe",
+        "language": result["language"],
+        "duration": result["duration"],
+        "text": result["text"],
+        "segments": [
+            {"id": idx, **seg} for idx, seg in enumerate(result["segments"])
+        ],
+    }
 
 
 # Serves the widget and demo page (disabled by default when ENV=production).
