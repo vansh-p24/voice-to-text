@@ -24,6 +24,14 @@ from faster_whisper.tokenizer import _LANGUAGE_CODES
 # pyrefly: ignore[missing-import]
 from pydantic import BaseModel, Field
 
+from engines import (
+    INDIC_LANGUAGES,
+    SAMPLE_RATE,
+    SUPPORTED_ENGINES,
+    IndicConformerEngine,
+    decode_audio_16k_mono,
+    resolve_engine,
+)
 from keys import KeyStore, SlidingWindowRateLimiter, check_allowlists
 from portal import SESSION_COOKIE_NAME, SESSION_TTL_DAYS, UserRecord, UserStore
 
@@ -41,6 +49,10 @@ logger = logging.getLogger("stt_api")
 MODEL_NAME = os.getenv("WHISPER_MODEL", "small")  # tiny, base, small, medium, large-v3
 DEVICE = os.getenv("WHISPER_DEVICE", "cpu")       # cpu or cuda
 COMPUTE = os.getenv("WHISPER_COMPUTE", "int8")    # int8 on CPU, float16 on GPU
+INDIC_ENABLED = os.getenv("INDIC_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+INDIC_REPO_ID = os.getenv("INDIC_REPO_ID", "yashwork-byte/indic-conformer-600m-int8-onnx").strip()
+INDIC_FRAME_DURATION_SEC = float(os.getenv("INDIC_FRAME_DURATION_SEC", "0.08"))
+INDIC_DETECT_THRESHOLD = float(os.getenv("INDIC_DETECT_THRESHOLD", "0.5"))
 API_KEY = os.getenv("STT_API_KEY", "" if IS_PROD else "dev-key")
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "" if IS_PROD else "dev-admin-key")
 KEYS_DB_PATH = os.getenv("KEYS_DB_PATH", str(Path(__file__).parent / "data" / "keys.db"))
@@ -92,6 +104,7 @@ else:
 key_store = KeyStore(KEYS_DB_PATH)
 user_store = UserStore(KEYS_DB_PATH)
 rate_limiter = SlidingWindowRateLimiter()
+indic_engine = IndicConformerEngine(INDIC_REPO_ID, frame_duration_sec=INDIC_FRAME_DURATION_SEC)
 
 app = FastAPI(title="Voice to Text API")
 app.add_middleware(
@@ -232,7 +245,13 @@ def _probe_duration_seconds(data: bytes) -> float | None:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": MODEL_NAME, "loaded": _model is not None}
+    return {
+        "status": "ok",
+        "model": MODEL_NAME,
+        "loaded": _model is not None,
+        "indic_enabled": INDIC_ENABLED,
+        "indic_loaded": indic_engine.loaded,
+    }
 
 
 @app.get("/ready")
@@ -240,6 +259,16 @@ def ready():
     if _model is None:
         raise HTTPException(503, "Model not loaded yet")
     return {"status": "ready", "model": MODEL_NAME}
+
+
+@app.get("/voice.js", include_in_schema=False)
+def voice_widget():
+    """Always serve the embeddable widget, even when SERVE_STATIC=false in production."""
+    return FileResponse(
+        Path(__file__).parent / "static" / "voice.js",
+        media_type="application/javascript; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 
 @app.get("/dashboard", include_in_schema=False)
@@ -419,6 +448,7 @@ def _run_transcription(
     task: str,
     x_api_key: str,
     authorization: str,
+    engine: str = "auto",
     initial_prompt: str | None = None,
     temperature: float | None = None,
 ) -> dict:
@@ -463,6 +493,22 @@ def _run_transcription(
     if language and language not in SUPPORTED_LANGUAGES:
         raise HTTPException(400, f"Unsupported language code: {language}")
 
+    engine = engine.strip().lower()
+    if engine not in SUPPORTED_ENGINES:
+        raise HTTPException(400, "engine must be auto, whisper, or indic")
+
+    try:
+        prelim_engine = resolve_engine(
+            engine,
+            task=task,
+            language=language,
+            indic_enabled=INDIC_ENABLED,
+        )
+    except PermissionError as exc:
+        raise HTTPException(503, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
     if temperature is not None and not (0.0 <= temperature <= 1.0):
         raise HTTPException(400, "temperature must be between 0.0 and 1.0")
 
@@ -486,64 +532,143 @@ def _run_transcription(
 
     req_start = time.monotonic()
     try:
-        try:
-            model = get_model()
-        except Exception as exc:
-            logger.exception("Failed to load Whisper model=%s", MODEL_NAME)
-            raise HTTPException(503, f"Could not load the Whisper model: {type(exc).__name__}")
+        chosen_engine = prelim_engine
+        decoded_wav = None
+        detected_lang: str | None = None
 
-        try:
-            transcribe_kwargs: dict = {
-                "language": language or None,
-                "task": task,
-                "vad_filter": True,  # skip silence
-            }
-            if initial_prompt:
-                transcribe_kwargs["initial_prompt"] = initial_prompt
-            if temperature is not None:
-                transcribe_kwargs["temperature"] = temperature
+        need_decode_for_indic = chosen_engine == "indic"
+        need_auto_detect = (
+            engine == "auto" and INDIC_ENABLED and task == "transcribe" and not language
+        )
+        need_forced_indic_detect = engine == "indic" and not language
 
-            segments, info = model.transcribe(io.BytesIO(data), **transcribe_kwargs)
-            if info.duration is not None and info.duration > MAX_SECONDS:
+        if need_decode_for_indic or need_auto_detect or need_forced_indic_detect:
+            try:
+                decoded_wav = decode_audio_16k_mono(data)
+            except Exception as exc:
+                logger.exception("Audio decode failed key=%s bytes=%d", key_label, len(data))
+                raise HTTPException(400, f"Could not decode audio: {type(exc).__name__}")
+            if len(decoded_wav) == 0:
+                raise HTTPException(400, "Empty audio")
+            if (len(decoded_wav) / SAMPLE_RATE) > MAX_SECONDS:
                 raise HTTPException(413, f"Audio too long (max {int(MAX_SECONDS)}s)")
-            parts = [
-                {"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()}
-                for s in segments
-            ]
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception(
-                "Transcription failed key=%s bytes=%d task=%s lang=%s",
-                key_label,
-                len(data),
-                task,
-                language or "auto",
-            )
-            raise HTTPException(400, f"Could not transcribe audio: {type(exc).__name__}")
+
+        if need_auto_detect or need_forced_indic_detect:
+            try:
+                whisper_model = get_model()
+            except Exception as exc:
+                logger.exception("Failed to load Whisper model=%s", MODEL_NAME)
+                raise HTTPException(503, f"Could not load the Whisper model: {type(exc).__name__}")
+            try:
+                det_lang, det_prob, _ = whisper_model.detect_language(
+                    audio=decoded_wav,
+                    vad_filter=True,
+                )
+            except Exception as exc:
+                logger.exception("Language detection failed key=%s", key_label)
+                raise HTTPException(400, f"Could not detect language: {type(exc).__name__}")
+
+            if need_forced_indic_detect:
+                if det_lang not in INDIC_LANGUAGES:
+                    raise HTTPException(
+                        400,
+                        f"Detected language '{det_lang}' is not supported by IndicConformer",
+                    )
+                detected_lang = det_lang
+                chosen_engine = "indic"
+            else:
+                detected_lang = det_lang if det_prob >= INDIC_DETECT_THRESHOLD else None
+                chosen_engine = resolve_engine(
+                    engine,
+                    task=task,
+                    language=language,
+                    indic_enabled=INDIC_ENABLED,
+                    detected_language=detected_lang,
+                )
+                if chosen_engine == "whisper" and not language:
+                    language = det_lang
+
+        if chosen_engine == "indic":
+            target_lang = language or detected_lang or ""
+            try:
+                result = indic_engine.transcribe(decoded_wav, target_lang)
+            except Exception as exc:
+                logger.exception(
+                    "IndicConformer transcription failed key=%s bytes=%d lang=%s",
+                    key_label,
+                    len(data),
+                    target_lang,
+                )
+                raise HTTPException(400, f"Could not transcribe audio: {type(exc).__name__}")
+            duration = result["duration"]
+            out_lang = result["language"]
+            parts = result["segments"]
+            text = result["text"]
+        else:
+            try:
+                model = get_model()
+            except Exception as exc:
+                logger.exception("Failed to load Whisper model=%s", MODEL_NAME)
+                raise HTTPException(503, f"Could not load the Whisper model: {type(exc).__name__}")
+
+            try:
+                transcribe_kwargs: dict = {
+                    "language": language or None,
+                    "task": task,
+                    "vad_filter": True,  # skip silence
+                }
+                if initial_prompt:
+                    transcribe_kwargs["initial_prompt"] = initial_prompt
+                if temperature is not None:
+                    transcribe_kwargs["temperature"] = temperature
+
+                audio_input = decoded_wav if decoded_wav is not None else io.BytesIO(data)
+                segments, info = model.transcribe(audio_input, **transcribe_kwargs)
+                if info.duration is not None and info.duration > MAX_SECONDS:
+                    raise HTTPException(413, f"Audio too long (max {int(MAX_SECONDS)}s)")
+                parts = [
+                    {"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()}
+                    for s in segments
+                ]
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Transcription failed key=%s bytes=%d task=%s lang=%s",
+                    key_label,
+                    len(data),
+                    task,
+                    language or "auto",
+                )
+                raise HTTPException(400, f"Could not transcribe audio: {type(exc).__name__}")
+            duration = round(info.duration, 2)
+            out_lang = info.language
+            text = " ".join(p["text"] for p in parts)
 
         if record is not None and record.id is not None:
             try:
-                key_store.record_usage(record.id, info.duration or 0.0)
+                key_store.record_usage(record.id, duration or 0.0)
             except Exception:
                 logger.exception("Failed to record usage for key id=%s", record.id)
 
         elapsed = time.monotonic() - req_start
         logger.info(
-            "Transcribed key=%s bytes=%d duration=%.2fs lang=%s task=%s elapsed=%.2fs segments=%d",
+            "Transcribed engine=%s key=%s bytes=%d duration=%.2fs lang=%s task=%s elapsed=%.2fs segments=%d",
+            chosen_engine,
             key_label,
             len(data),
-            info.duration,
-            info.language,
+            duration,
+            out_lang,
             task,
             elapsed,
             len(parts),
         )
         return {
-            "text": " ".join(p["text"] for p in parts),
-            "language": info.language,
-            "duration": round(info.duration, 2),
+            "text": text,
+            "language": out_lang,
+            "duration": duration,
             "segments": parts,
+            "engine": chosen_engine,
         }
     finally:
         _transcribe_sem.release()
@@ -555,6 +680,7 @@ def transcribe(
     file: UploadFile = File(...),
     language: str = Form(""),        # "" = auto detect, or "en", "hi", "gu"
     task: str = Form("transcribe"),  # "translate" gives English output
+    engine: str = Form("auto"),      # auto, whisper, or indic
     x_api_key: str = Header(""),
     authorization: str = Header(""),
 ):
@@ -563,6 +689,7 @@ def transcribe(
         file=file,
         language=language,
         task=task,
+        engine=engine,
         x_api_key=x_api_key,
         authorization=authorization,
     )
@@ -577,6 +704,7 @@ def openai_transcriptions(
     prompt: str = Form(""),
     response_format: str = Form("json"),      # json, text, verbose_json, srt, vtt
     temperature: float = Form(0.0),
+    engine: str = Form("auto"),               # optional: auto, whisper, or indic
     x_api_key: str = Header(""),
     authorization: str = Header(""),
 ):
@@ -593,6 +721,7 @@ def openai_transcriptions(
         file=file,
         language=language,
         task="transcribe",
+        engine=engine,
         x_api_key=x_api_key,
         authorization=authorization,
         initial_prompt=prompt or None,

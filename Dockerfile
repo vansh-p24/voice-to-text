@@ -14,7 +14,7 @@ RUN useradd --create-home --uid 10001 appuser \
     && mkdir -p /data/hf_cache \
     && chown -R appuser:appuser /app /data
 
-COPY --chown=appuser:appuser app.py keys.py portal.py manage_keys.py .
+COPY --chown=appuser:appuser app.py engines.py keys.py portal.py manage_keys.py .
 COPY --chown=appuser:appuser static ./static
 
 USER appuser

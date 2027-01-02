@@ -211,6 +211,8 @@
         <pre id="curlSnippet"></pre>
         <div class="muted" style="margin-top:12px">Python (openai SDK)</div>
         <pre id="pySnippet"></pre>
+        <div class="muted" style="margin-top:12px">Embeddable web widget (proxy recommended — omit <span class="mono">data-key</span> on public sites)</div>
+        <pre id="widgetSnippet"></pre>
       </section>
     </main>
   </div>
@@ -265,6 +267,12 @@ client = OpenAI(base_url="${origin}/v1", api_key="${sampleKey}")
 with open("recording.mp3", "rb") as f:
     res = client.audio.transcriptions.create(model="whisper-1", file=f)
 print(res.text)`;
+        $("widgetSnippet").textContent =
+`<!-- Inline pill next to #msg -->
+<script src="${origin}/voice.js" data-target="#msg" data-api="https://YOUR-SITE/api/transcribe" data-language="gu" data-engine="auto"></script>
+
+<!-- Floating button over any page -->
+<script src="${origin}/voice.js" data-mode="floating" data-position="bottom-right" data-api="https://YOUR-SITE/api/transcribe"></script>`;
       }
 
       function setAuthMode(mode) {

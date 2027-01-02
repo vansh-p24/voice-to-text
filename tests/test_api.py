@@ -44,7 +44,15 @@ def test_health_ready_and_static(monkeypatch):
     assert client.get("/ready").status_code == 200
 
     assert client.get("/").status_code == 200
-    assert client.get("/voice.js").status_code == 200
+    js = client.get("/voice.js")
+    assert js.status_code == 200
+    assert "javascript" in js.headers["content-type"]
+    assert "max-age=300" in js.headers["cache-control"]
+    assert "attachShadow" in js.text
+    assert 'form.append("engine", engine)' in js.text
+    assert 'form.append("task", task)' in js.text
+    # Dedicated route exists directly on app even when SERVE_STATIC=false in production
+    assert any(getattr(r, "path", None) == "/voice.js" for r in app.routes)
 
 
 def test_rejects_bad_requests():

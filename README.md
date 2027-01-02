@@ -33,6 +33,18 @@ with open("recording.mp3", "rb") as f:
 print(res.text)
 ```
 
+### IndicConformer Hybrid Routing (Hindi, Gujarati & 20 Indic languages)
+Enable the lightweight INT8 ONNX engine (`onnxruntime`, no PyTorch required) with:
+
+```powershell
+$env:INDIC_ENABLED="true"
+```
+
+Pass optional form field `engine` (`auto`, `whisper`, or `indic`):
+- `auto` (default): routes explicit Indic languages (`hi`, `gu`, etc.) to IndicConformer; for auto-detect, uses Whisper's fast `detect_language` and hands Indic audio to IndicConformer; keeps `en`, other global languages, and `task=translate` on Whisper.
+- `whisper`: always uses Whisper.
+- `indic`: forces IndicConformer (`task=transcribe` only).
+
 ### Self-Service Developer Dashboard (`/dashboard`)
 Users can sign up, sign in, generate their own `stt_live_...` API keys, inspect usage, and revoke keys at `http://127.0.0.1:8000/dashboard`.
 - Passwords are hashed with `hashlib.scrypt` (random salt) and sessions are SHA-256 hashed in SQLite (`HttpOnly`, `SameSite=Lax` cookie, `Secure` in production).
@@ -88,12 +100,29 @@ Persist both the Whisper model cache and the SQLite keys database across restart
 
 Note: `requirements.txt` pins `av==18.1.1` because `faster-whisper==1.2.1` is incompatible with PyAV 19+.
 
-## Add to another website
-1. Deploy this server behind HTTPS.
-2. Add that website to `ALLOWED_ORIGINS` (or better, proxy `/v1/transcribe` through your website's backend so no API key is shipped to browsers).
-3. Paste:
+## Add to another website (Embeddable Widget)
+`GET /voice.js` is always served (even when `SERVE_STATIC=false` in production) and renders inside an isolated Shadow DOM so the host site's CSS won't break it.
 
-       <script src="https://YOUR-SERVER/voice.js" data-target="#msg" data-api="https://YOUR-SITE/api/transcribe"></script>
+1. Deploy this server behind HTTPS.
+2. Proxy `/v1/transcribe` through your website's backend so no API key is exposed in HTML (for internal-only tools you can pass `data-key` + configure `ALLOWED_ORIGINS`).
+3. Paste either mode:
+
+```html
+<!-- Inline styled pill right after #msg -->
+<script src="https://YOUR-SERVER/voice.js"
+  data-target="#msg"
+  data-api="https://YOUR-SITE/api/transcribe"
+  data-language="gu"
+  data-engine="auto"></script>
+
+<!-- Floating mic button (inserts into data-target or last focused field) -->
+<script src="https://YOUR-SERVER/voice.js"
+  data-mode="floating"
+  data-position="bottom-right"
+  data-api="https://YOUR-SITE/api/transcribe"></script>
+```
+
+Supported widget attributes: `data-target`, `data-api`, `data-key`, `data-language`, `data-engine` (`auto`/`whisper`/`indic`), `data-task` (`transcribe`/`translate`), `data-mode` (`inline`/`floating`), `data-position` (`bottom-right`/`bottom-left`), `data-theme` (`auto`/`light`/`dark`), `data-label`, `data-timeout-ms`, `data-max-seconds`.
 
 ## Before going public
 - Run with `ENV=production` and a strong `STT_API_KEY`.
